@@ -1260,7 +1260,7 @@ async function ejecutarAccion(accion) {
     if (_r != null) return _r;
   }
   if (cheques && cheques.MANEJA.includes(accion.accion)) {
-    const _r = cheques.ejecutarAccion(db, accion, { moneda: "USD" });
+    const _r = cheques.ejecutarAccion(db, accion, { moneda: "USD", lleva_kg: false });
     if (_r != null) return _r;
   }
   const hoy = new Date().toISOString().split("T")[0];
@@ -2335,7 +2335,10 @@ app.post("/api/importar", (req, res) => {
 app.get("/api/transacciones", (req, res) => {
   const limite = parseInt(req.query.limite) || 100;
   const rows = db.prepare("SELECT * FROM transacciones ORDER BY fecha DESC, created_at DESC LIMIT ?").all(limite);
-  res.json(rows);
+  // "futuro" marca lo que todavía no venció, para que el tablero lo pinte
+  // distinto. El día que llega la fecha deja de serlo solo, sin tocar nada.
+  const hoyISO = new Date().toISOString().slice(0, 10);
+  res.json(rows.map(r => ({ ...r, futuro: String(r.fecha || "") > hoyISO })));
 });
 
 app.get("/api/cc_movimientos", (req, res) => {
@@ -2626,7 +2629,8 @@ app.get("/api/proyeccion", (req, res) => {
   const meses = parseInt(req.query.meses) || 12;
   // Caja inicial: saldo real desde el ciclo 25/26
   const desde = parseCiclo('25/26', 'productivo').fecha_desde;
-  const c = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha >= ?").get(desde);
+  const hoyISO = new Date().toISOString().slice(0, 10);
+  const c = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha >= ? AND fecha <= ?").get(desde, hoyISO);
   let saldo = Math.round((c.ing - c.egr) * 100) / 100;
 
   // Perfil de gasto POR MES del ciclo 25/26 (no un promedio plano): cada mes calendario
@@ -2656,6 +2660,12 @@ app.get("/api/proyeccion", (req, res) => {
     const invs = db.prepare("SELECT * FROM inversores WHERE estado='ACTIVO' AND fecha_vencimiento LIKE ?").all(like);
     const invVenc = Math.round(invs.reduce((s, inv) => s + calcularDeudaInversor(inv), 0) * 100) / 100;
 
+    // Movimientos ya cargados con fecha en ese mes futuro (ventas a plazo, pagos
+    // diferidos). Antes caían enteros en la caja de hoy; ahora caen en su mes.
+    const movFut = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha LIKE ? AND fecha > ?").get(like, hoyISO);
+    const movIn = Math.round((movFut.ing || 0) * 100) / 100;
+    const movOut = Math.round((movFut.egr || 0) * 100) / 100;
+
     const aj = ajustes[mes] || {};
     // Gasto estimado = ajuste manual, si no el gasto de ESE mes calendario en 25/26, si no el promedio
     const baseMes = (perfilMesCal[mmCal] != null) ? Math.round(perfilMesCal[mmCal] * 100) / 100 : promedioEgreso;
@@ -2663,14 +2673,14 @@ app.get("/api/proyeccion", (req, res) => {
     const ingresoEst = (aj.ingreso_estimado != null) ? aj.ingreso_estimado : 0;
 
     const saldoInicial = saldo;
-    const totalIn = ingresoEst + chR;
-    const totalOut = egresoEst + chE + invVenc;
+    const totalIn = ingresoEst + chR + movIn;
+    const totalOut = egresoEst + chE + invVenc + movOut;
     saldo = Math.round((saldoInicial + totalIn - totalOut) * 100) / 100;
 
     proyeccion.push({
       mes, saldo_inicial: saldoInicial,
-      ingreso_estimado: ingresoEst, cheques_recibir: chR,
-      egreso_estimado: egresoEst, cheques_pagar: chE, inversores: invVenc,
+      ingreso_estimado: ingresoEst, cheques_recibir: chR, movimientos_cobrar: movIn,
+      egreso_estimado: egresoEst, cheques_pagar: chE, inversores: invVenc, movimientos_pagar: movOut,
       saldo_final: saldo, editado: !!ajustes[mes], base_mes: baseMes
     });
   }
@@ -2889,8 +2899,17 @@ function getPatrimonioActual() {
   // Caja: saldo real acumulado, SOLO desde el ciclo 25/26 (lo anterior es histórico
   // incompleto cargado por archivo, sin ingresos → distorsiona la caja).
   const desde = parseCiclo('25/26', 'productivo').fecha_desde;   // 2025-03-01
-  const c = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha >= ?").get(desde);
+  // La caja corta en hoy: un movimiento con fecha futura todavía no pasó por el
+  // banco. Se carga con la fecha en que se cobra o se paga, y hasta ese día es
+  // algo por cobrar o por pagar, no saldo disponible.
+  const hoyISO = new Date().toISOString().slice(0, 10);
+  const c = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha >= ? AND fecha <= ?").get(desde, hoyISO);
   const caja = Math.round((c.ing - c.egr) * 100) / 100;
+  // Lo cargado que todavía no venció. No es caja, pero es real: entra al
+  // patrimonio aparte, igual que un cheque pendiente.
+  const fut = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha > ?").get(hoyISO);
+  const por_cobrar = Math.round((fut.ing || 0) * 100) / 100;
+  const por_pagar = Math.round((fut.egr || 0) * 100) / 100;
   // Fondo de reposición: amortizaciones que salieron del flujo pero están resguardadas
   const f = db.prepare("SELECT COALESCE(SUM(monto),0) f FROM amortizaciones").get();
   const fondo = Math.round((f.f || 0) * 100) / 100;
@@ -2913,10 +2932,10 @@ function getPatrimonioActual() {
   const deuda_cc = Math.round(getResumenCuentasCorrientes().reduce((s, c) => s + Math.max(parseFloat(c.saldo) || 0, 0), 0) * 100) / 100;
   const deuda_inversores = Math.round(getInversoresActivos().reduce((s, i) => s + calcularDeudaInversor(i), 0) * 100) / 100;
 
-  const activos = Math.round((caja + fondo + ganado + bienes + stock) * 100) / 100;
-  const pasivos = Math.round((deuda_cheques + deuda_cc + deuda_inversores) * 100) / 100;
+  const activos = Math.round((caja + por_cobrar + fondo + ganado + bienes + stock) * 100) / 100;
+  const pasivos = Math.round((deuda_cheques + deuda_cc + deuda_inversores + por_pagar) * 100) / 100;
   const total = Math.round((activos - pasivos) * 100) / 100;
-  return { caja, fondo, ganado, bienes, stock, deuda_cheques, deuda_cc, deuda_inversores, activos, pasivos, total };
+  return { caja, por_cobrar, por_pagar, fondo, ganado, bienes, stock, deuda_cheques, deuda_cc, deuda_inversores, activos, pasivos, total };
 }
 
 app.get("/api/patrimonio", (req, res) => {
